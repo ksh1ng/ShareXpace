@@ -1,4 +1,4 @@
-import { index, integer, primaryKey, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const workspaces = sqliteTable("workspaces", {
   id: text("id").primaryKey(),
@@ -27,7 +27,116 @@ export const memoryRecords = sqliteTable("memory_records", {
   sourceUrl: text("source_url"),
   summary: text("summary"),
   recordVersion: integer("version").notNull().default(1),
+  memoryType: text("memory_type").notNull().default("semantic"),
+  confidence: real("confidence").notNull().default(0.7),
+  importance: real("importance").notNull().default(0.5),
+  effectiveFrom: text("effective_from"),
+  effectiveTo: text("effective_to"),
+  lastConfirmedAt: text("last_confirmed_at"),
+  lastAccessedAt: text("last_accessed_at"),
+  accessCount: integer("access_count").notNull().default(0),
 });
+
+export const workspaceEvents = sqliteTable("workspace_events", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id").notNull(),
+  actor: text("actor").notNull(),
+  eventType: text("event_type").notNull(),
+  content: text("content").notNull(),
+  sourceType: text("source_type").notNull(),
+  sourceId: text("source_id"),
+  contentHash: text("content_hash").notNull(),
+  metadataJson: text("metadata_json"),
+  occurredAt: text("occurred_at").notNull(),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  index("workspace_events_workspace_time_idx").on(table.workspaceId, table.occurredAt),
+  index("workspace_events_workspace_source_idx").on(table.workspaceId, table.sourceType, table.sourceId),
+  index("workspace_events_workspace_hash_idx").on(table.workspaceId, table.contentHash),
+]);
+
+export const memorySources = sqliteTable("memory_sources", {
+  memoryId: text("memory_id").notNull(),
+  eventId: text("event_id").notNull(),
+  workspaceId: text("workspace_id").notNull(),
+  relation: text("relation").notNull().default("derived_from"),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.memoryId, table.eventId] }),
+  index("memory_sources_workspace_event_idx").on(table.workspaceId, table.eventId),
+]);
+
+export const memoryEntities = sqliteTable("memory_entities", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id").notNull(),
+  normalizedName: text("normalized_name").notNull(),
+  displayName: text("display_name").notNull(),
+  entityType: text("entity_type").notNull().default("concept"),
+  mentionCount: integer("mention_count").notNull().default(1),
+  firstSeenAt: text("first_seen_at").notNull(),
+  lastSeenAt: text("last_seen_at").notNull(),
+  metadataJson: text("metadata_json"),
+}, (table) => [
+  uniqueIndex("memory_entities_workspace_name_idx").on(table.workspaceId, table.normalizedName),
+]);
+
+export const memoryEntityLinks = sqliteTable("memory_entity_links", {
+  memoryId: text("memory_id").notNull(),
+  entityId: text("entity_id").notNull(),
+  workspaceId: text("workspace_id").notNull(),
+  relevance: real("relevance").notNull().default(0.5),
+  mentionCount: integer("mention_count").notNull().default(1),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.memoryId, table.entityId] }),
+  index("memory_entity_links_workspace_entity_idx").on(table.workspaceId, table.entityId),
+]);
+
+export const memoryRelations = sqliteTable("memory_relations", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id").notNull(),
+  fromEntityId: text("from_entity_id").notNull(),
+  relationType: text("relation_type").notNull(),
+  toEntityId: text("to_entity_id").notNull(),
+  confidence: real("confidence").notNull().default(0.5),
+  evidenceCount: integer("evidence_count").notNull().default(1),
+  firstSeenAt: text("first_seen_at").notNull(),
+  lastSeenAt: text("last_seen_at").notNull(),
+}, (table) => [
+  index("memory_relations_workspace_from_idx").on(table.workspaceId, table.fromEntityId),
+  index("memory_relations_workspace_to_idx").on(table.workspaceId, table.toEntityId),
+  uniqueIndex("memory_relations_workspace_edge_idx").on(table.workspaceId, table.fromEntityId, table.relationType, table.toEntityId),
+]);
+
+export const memoryConflicts = sqliteTable("memory_conflicts", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id").notNull(),
+  subjectKey: text("subject_key").notNull(),
+  leftMemoryId: text("left_memory_id").notNull(),
+  rightMemoryId: text("right_memory_id").notNull(),
+  status: text("status").notNull().default("open"),
+  reason: text("reason").notNull(),
+  createdAt: text("created_at").notNull(),
+  resolvedAt: text("resolved_at"),
+  resolutionMemoryId: text("resolution_memory_id"),
+}, (table) => [
+  index("memory_conflicts_workspace_subject_idx").on(table.workspaceId, table.subjectKey),
+  uniqueIndex("memory_conflicts_workspace_pair_idx").on(table.workspaceId, table.leftMemoryId, table.rightMemoryId),
+]);
+
+export const consolidationRuns = sqliteTable("consolidation_runs", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id").notNull(),
+  triggerMemoryId: text("trigger_memory_id"),
+  status: text("status").notNull(),
+  entitiesUpserted: integer("entities_upserted").notNull().default(0),
+  relationsUpserted: integer("relations_upserted").notNull().default(0),
+  duplicatesMerged: integer("duplicates_merged").notNull().default(0),
+  conflictsFound: integer("conflicts_found").notNull().default(0),
+  error: text("error"),
+  startedAt: text("started_at").notNull(),
+  completedAt: text("completed_at"),
+}, (table) => [index("consolidation_runs_workspace_time_idx").on(table.workspaceId, table.startedAt)]);
 
 export const reuseEvents = sqliteTable("reuse_events", {
   id: text("id").primaryKey(),

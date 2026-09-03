@@ -1,12 +1,16 @@
 import { relayConfirmRoute, relayCreateAgentHandoff, relayPreflight, relaySearchMemory, relaySubmitAgentResult } from "../_lib/relay-service";
+import { consolidateWorkspaceBatch } from "../_lib/memory-consolidation";
 import {
   ApiError,
   createWorkspace,
   getChatMessages,
+  getMemoryGraphStatus,
   getWorkspace,
   getWorkspaceState,
   listWorkspaces,
   recordMcpEvent,
+  recordWorkspaceEvent,
+  resolveMemoryConflict,
   resolveMcpAccess,
   runtimeEnv,
   workspaceId,
@@ -230,6 +234,36 @@ const tools = [
     description: "Returns current route metrics, token savings, prompt-cache usage, connected MCP members, and recent non-stale knowledge.",
     inputSchema: { type: "object", properties: { workspaceId: workspaceIdSchema, memberName: memberNameSchema }, required: ["workspaceId", "memberName"], additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false, destructiveHint: false },
+  },
+  {
+    name: "relay_consolidate_memory",
+    title: "Consolidate Workspace memory",
+    description: "Builds entity links and relations for unconsolidated memory, merges exact duplicates, and flags conflicting answers for review. It does not call a model.",
+    inputSchema: {
+      type: "object",
+      properties: { workspaceId: workspaceIdSchema, limit: { type: "integer", minimum: 1, maximum: 100, default: 25 }, memberName: memberNameSchema },
+      required: ["workspaceId", "memberName"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false },
+  },
+  {
+    name: "relay_resolve_memory_conflict",
+    title: "Resolve a Workspace memory conflict",
+    description: "Selects the current answer from a reported memory conflict. The rejected answer is preserved as superseded history. Call only after the member explicitly chooses an answer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspaceId: workspaceIdSchema,
+        conflictId: { type: "string" },
+        selectedMemoryId: { type: "string" },
+        confirmedByUser: { type: "boolean", const: true },
+        memberName: memberNameSchema,
+      },
+      required: ["workspaceId", "conflictId", "selectedMemoryId", "confirmedByUser", "memberName"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false },
   },
 ];
 
@@ -466,11 +500,21 @@ async function callTool(actor: string, name: string, args: Record<string, unknow
       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?)`)
       .bind(id, workspaceId(), actor, kind, content, kind === "agent" ? agent : null, kind === "agent" ? "done" : null, now)
       .run();
+    await recordWorkspaceEvent({ actor, eventType: kind === "agent" ? "agent_update_posted" : "discussion_posted", content, sourceType: "mcp_update", sourceId: id, occurredAt: now, metadata: { agent: kind === "agent" ? agent : null } });
     return { id, author: actor, kind, content, agent: kind === "agent" ? agent : null, createdAt: now };
   }
   if (name === "relay_get_workspace") {
-    const state = await getWorkspaceState();
-    return { ...state, records: state.records.slice(0, 25).map((record) => ({ id: record.id, title: record.title, summary: record.summary, knowledgeType: record.knowledge_type, expiresAt: record.expires_at, supersededBy: record.superseded_by })) };
+    const [state, memoryGraph] = await Promise.all([getWorkspaceState(), getMemoryGraphStatus()]);
+    return { ...state, memoryGraph, records: state.records.slice(0, 25).map((record) => ({ id: record.id, title: record.title, summary: record.summary, knowledgeType: record.knowledge_type, memoryType: record.memory_type, confidence: record.confidence, importance: record.importance, expiresAt: record.expires_at, supersededBy: record.superseded_by })) };
+  }
+  if (name === "relay_consolidate_memory") {
+    return consolidateWorkspaceBatch(runtimeEnv().DB, workspaceId(), typeof args.limit === "number" ? args.limit : 25);
+  }
+  if (name === "relay_resolve_memory_conflict") {
+    if (args.confirmedByUser !== true || typeof args.conflictId !== "string" || typeof args.selectedMemoryId !== "string") {
+      throw new ApiError("Explicit member confirmation, conflictId and selectedMemoryId are required.", 409, "memory_conflict_confirmation_required");
+    }
+    return resolveMemoryConflict({ conflictId: args.conflictId, selectedMemoryId: args.selectedMemoryId, actor });
   }
   throw new ApiError(`Unknown Relay tool: ${name}`, 404, "tool_not_found");
 }

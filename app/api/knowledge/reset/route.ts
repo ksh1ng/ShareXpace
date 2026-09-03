@@ -37,6 +37,13 @@ export async function POST(request: Request) {
     if (FILES) await Promise.all(objects.map((object) => FILES.delete(object.object_key)));
 
     await DB.batch([
+      DB.prepare("DELETE FROM memory_conflicts WHERE workspace_id = ?").bind(id),
+      DB.prepare("DELETE FROM consolidation_runs WHERE workspace_id = ?").bind(id),
+      DB.prepare("DELETE FROM memory_relations WHERE workspace_id = ?").bind(id),
+      DB.prepare("DELETE FROM memory_entity_links WHERE workspace_id = ?").bind(id),
+      DB.prepare("DELETE FROM memory_entities WHERE workspace_id = ?").bind(id),
+      DB.prepare("DELETE FROM memory_sources WHERE workspace_id = ?").bind(id),
+      DB.prepare("DELETE FROM workspace_events WHERE workspace_id = ? AND source_type IN ('memory_record', 'file')").bind(id),
       DB.prepare("DELETE FROM document_chunk_embeddings WHERE workspace_id = ?").bind(id),
       DB.prepare("DELETE FROM document_chunks WHERE workspace_id = ?").bind(id),
       DB.prepare("DELETE FROM record_embeddings WHERE workspace_id = ?").bind(id),

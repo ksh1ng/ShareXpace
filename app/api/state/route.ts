@@ -1,9 +1,9 @@
-import { getWorkspaceState, relativeTime, requireActor, withRequestedWorkspaceResponse } from "../_lib/workspace";
+import { getMemoryGraphStatus, getWorkspaceState, relativeTime, requireActor, withRequestedWorkspaceResponse } from "../_lib/workspace";
 
 export async function GET(request: Request) {
   return withRequestedWorkspaceResponse(request, "Unable to load workspace.", async () => {
     requireActor(request);
-    const state = await getWorkspaceState();
+    const [state, memoryGraph] = await Promise.all([getWorkspaceState(), getMemoryGraphStatus()]);
     return Response.json({
       records: state.records.map((record, index) => ({
         id: record.id,
@@ -25,6 +25,14 @@ export async function GET(request: Request) {
         sourceUrl: record.source_url,
         summary: record.summary,
         version: record.version,
+        memoryType: record.memory_type,
+        confidence: record.confidence,
+        importance: record.importance,
+        effectiveFrom: record.effective_from,
+        effectiveTo: record.effective_to,
+        lastConfirmedAt: record.last_confirmed_at,
+        lastAccessedAt: record.last_accessed_at,
+        accessCount: record.access_count,
         stale: Boolean(record.superseded_by || record.requires_refresh || (record.expires_at && new Date(record.expires_at).getTime() <= Date.now())),
         searchedAt: record.generated_at ?? record.created_at,
         cacheHitCount: record.cache_hit_count ?? 0,
@@ -44,6 +52,7 @@ export async function GET(request: Request) {
       workspaceId: state.workspaceId,
       workspaceName: state.workspaceName,
       workspace: state.workspace,
+      memoryGraph,
     });
   });
 }

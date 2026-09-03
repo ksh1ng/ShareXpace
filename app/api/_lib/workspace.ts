@@ -1,8 +1,10 @@
 import { env } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lexicalSimilarity } from "./retrieval-scoring";
+import { hybridMemoryScore, lexicalSimilarity } from "./retrieval-scoring";
+import { consolidateMemoryRecord, retrieveEntitySignals } from "./memory-consolidation";
 
 export type KnowledgeType = "static" | "semi_dynamic" | "dynamic" | "transactional" | "internal_decision";
+export type MemoryType = "episodic" | "semantic" | "decision" | "procedural" | "preference";
 export type DefenseRoute = "semantic_cache" | "rag" | "full_generation";
 export type BillingMode = "master" | "personal";
 export type TokenOperation = "auto" | "preview" | "generate_with_team_knowledge" | "force_full_generation" | "rag_refresh" | "refresh";
@@ -54,6 +56,14 @@ export type MemoryRow = {
   source_url: string | null;
   summary: string | null;
   version: number;
+  memory_type: MemoryType;
+  confidence: number;
+  importance: number;
+  effective_from: string | null;
+  effective_to: string | null;
+  last_confirmed_at: string | null;
+  last_accessed_at: string | null;
+  access_count: number;
   cache_hit_count?: number;
   rag_reuse_count?: number;
   last_hit_at?: string | null;
@@ -187,6 +197,12 @@ export function expiresAtFor(type: KnowledgeType, generatedAt = new Date()) {
   return ttl === null ? null : new Date(generatedAt.getTime() + ttl * 3_600_000).toISOString();
 }
 
+export function memoryTypeForKnowledge(type: KnowledgeType): MemoryType {
+  if (type === "internal_decision") return "decision";
+  if (type === "transactional") return "episodic";
+  return "semantic";
+}
+
 export function freshness(record: MemoryRow, now = Date.now()) {
   const expired = Boolean(record.expires_at && new Date(record.expires_at).getTime() <= now);
   const refreshRequired = Boolean(record.requires_refresh);
@@ -201,6 +217,84 @@ export function freshness(record: MemoryRow, now = Date.now()) {
     reason,
     directReuseAllowed: fresh && Boolean(record.allow_direct_reuse) && record.knowledge_type !== "transactional",
   };
+}
+
+async function contentHash(value: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export async function recordWorkspaceEvent(input: {
+  actor: string;
+  eventType: string;
+  content: string;
+  sourceType: "chat_message" | "memory_record" | "file" | "mcp_update" | "system";
+  sourceId?: string | null;
+  metadata?: Record<string, unknown> | null;
+  occurredAt?: string;
+}) {
+  const now = new Date().toISOString();
+  const occurredAt = input.occurredAt ?? now;
+  const hash = await contentHash(`${input.eventType}\n${input.content}`);
+  const existing = input.sourceId
+    ? await runtimeEnv().DB.prepare("SELECT id FROM workspace_events WHERE workspace_id = ? AND source_type = ? AND source_id = ? LIMIT 1")
+      .bind(workspaceId(), input.sourceType, input.sourceId).first<{ id: string }>()
+    : null;
+  if (existing) return existing.id;
+  const id = crypto.randomUUID();
+  await runtimeEnv().DB.prepare(`INSERT INTO workspace_events
+    (id, workspace_id, actor, event_type, content, source_type, source_id, content_hash, metadata_json, occurred_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .bind(id, workspaceId(), input.actor, input.eventType, input.content, input.sourceType, input.sourceId ?? null,
+      hash, input.metadata ? JSON.stringify(input.metadata) : null, occurredAt, now).run();
+  return id;
+}
+
+export async function linkMemorySource(memoryId: string, eventId: string, relation = "derived_from") {
+  await runtimeEnv().DB.prepare(`INSERT OR IGNORE INTO memory_sources
+    (memory_id, event_id, workspace_id, relation, created_at) VALUES (?, ?, ?, ?, ?)`)
+    .bind(memoryId, eventId, workspaceId(), relation, new Date().toISOString()).run();
+}
+
+export async function linkMemoryToRecordedSource(memoryId: string, sourceType: string, sourceId: string, relation = "derived_from") {
+  const event = await runtimeEnv().DB.prepare("SELECT id FROM workspace_events WHERE workspace_id = ? AND source_type = ? AND source_id = ? LIMIT 1")
+    .bind(workspaceId(), sourceType, sourceId).first<{ id: string }>();
+  if (!event) return false;
+  await linkMemorySource(memoryId, event.id, relation);
+  return true;
+}
+
+export async function recordMemoryOrigin(input: {
+  memoryId: string;
+  actor: string;
+  title: string;
+  detail: string;
+  eventType?: string;
+  occurredAt?: string;
+  metadata?: Record<string, unknown>;
+  memoryType?: MemoryType;
+  confidence?: number;
+  importance?: number;
+  consolidationExcludeMemoryId?: string | null;
+}) {
+  const confidence = Math.max(0, Math.min(1, input.confidence ?? 0.7));
+  const importance = Math.max(0, Math.min(1, input.importance ?? 0.5));
+  await runtimeEnv().DB.prepare(`UPDATE memory_records SET memory_type = ?, confidence = ?, importance = ?,
+      effective_from = COALESCE(effective_from, ?), last_confirmed_at = COALESCE(last_confirmed_at, ?)
+    WHERE id = ? AND workspace_id = ?`)
+    .bind(input.memoryType ?? "semantic", confidence, importance, input.occurredAt ?? new Date().toISOString(), input.occurredAt ?? new Date().toISOString(), input.memoryId, workspaceId()).run();
+  const eventId = await recordWorkspaceEvent({
+    actor: input.actor,
+    eventType: input.eventType ?? "memory_created",
+    content: `${input.title}\n\n${input.detail}`,
+    sourceType: "memory_record",
+    sourceId: input.memoryId,
+    occurredAt: input.occurredAt,
+    metadata: input.metadata,
+  });
+  await linkMemorySource(input.memoryId, eventId);
+  await consolidateMemoryRecord(runtimeEnv().DB, workspaceId(), input.memoryId, { excludeMemoryId: input.consolidationExcludeMemoryId });
+  return eventId;
 }
 
 export function actorFrom(request: Request) {
@@ -375,6 +469,14 @@ export async function ensureWorkspace() {
     await DB.prepare("SELECT claimed_at FROM token_estimates WHERE workspace_id = ? LIMIT 1").bind(id).first();
     await DB.prepare("SELECT processing_status FROM workspace_files WHERE workspace_id = ? LIMIT 1").bind(id).first();
     await DB.prepare("SELECT id FROM document_chunks WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT memory_type, confidence, importance, access_count FROM memory_records WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT id FROM workspace_events WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT memory_id FROM memory_sources WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT id FROM memory_entities WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT memory_id FROM memory_entity_links WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT id FROM memory_relations WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT id FROM memory_conflicts WHERE workspace_id = ? LIMIT 1").bind(id).first();
+    await DB.prepare("SELECT id FROM consolidation_runs WHERE workspace_id = ? LIMIT 1").bind(id).first();
   } catch {
     throw new ApiError("Database migrations have not been applied.", 503, "database_not_ready");
   }
@@ -390,6 +492,130 @@ export async function getChatMessages() {
   return (await runtimeEnv().DB.prepare("SELECT * FROM chat_messages WHERE workspace_id = ? ORDER BY created_at ASC LIMIT 120")
     .bind(workspaceId())
     .all<ChatRow>()).results;
+}
+
+export async function getMemoryGraphStatus() {
+  await ensureWorkspace();
+  const { DB } = runtimeEnv();
+  const id = workspaceId();
+  const [entities, relations, conflicts, runs] = await Promise.all([
+    DB.prepare("SELECT COUNT(*) AS count FROM memory_entities WHERE workspace_id = ?").bind(id).first<{ count: number }>(),
+    DB.prepare("SELECT COUNT(*) AS count FROM memory_relations WHERE workspace_id = ?").bind(id).first<{ count: number }>(),
+    DB.prepare("SELECT COUNT(*) AS count FROM memory_conflicts WHERE workspace_id = ? AND status = 'open'").bind(id).first<{ count: number }>(),
+    DB.prepare(`SELECT id, trigger_memory_id, status, entities_upserted, relations_upserted, duplicates_merged,
+      conflicts_found, error, started_at, completed_at FROM consolidation_runs WHERE workspace_id = ? ORDER BY started_at DESC LIMIT 10`)
+      .bind(id).all<{ id: string; trigger_memory_id: string | null; status: string; entities_upserted: number; relations_upserted: number; duplicates_merged: number; conflicts_found: number; error: string | null; started_at: string; completed_at: string | null }>(),
+  ]);
+  return {
+    entityCount: entities?.count ?? 0,
+    relationCount: relations?.count ?? 0,
+    openConflictCount: conflicts?.count ?? 0,
+    recentConsolidationRuns: runs.results.map((run) => ({
+      id: run.id,
+      triggerMemoryId: run.trigger_memory_id,
+      status: run.status,
+      entitiesUpserted: run.entities_upserted,
+      relationsUpserted: run.relations_upserted,
+      duplicatesMerged: run.duplicates_merged,
+      conflictsFound: run.conflicts_found,
+      error: run.error,
+      startedAt: run.started_at,
+      completedAt: run.completed_at,
+    })),
+  };
+}
+
+export async function getMemoryGraphDetails() {
+  await ensureWorkspace();
+  const { DB } = runtimeEnv();
+  const id = workspaceId();
+  const [status, entities, relations, conflicts] = await Promise.all([
+    getMemoryGraphStatus(),
+    DB.prepare(`SELECT id, display_name, entity_type, mention_count, first_seen_at, last_seen_at
+      FROM memory_entities WHERE workspace_id = ? ORDER BY mention_count DESC, last_seen_at DESC LIMIT 40`)
+      .bind(id).all<{ id: string; display_name: string; entity_type: string; mention_count: number; first_seen_at: string; last_seen_at: string }>(),
+    DB.prepare(`SELECT memory_relations.id, memory_relations.relation_type, memory_relations.confidence,
+        memory_relations.evidence_count, source.display_name AS source_name, target.display_name AS target_name
+      FROM memory_relations
+      JOIN memory_entities AS source ON source.id = memory_relations.from_entity_id
+      JOIN memory_entities AS target ON target.id = memory_relations.to_entity_id
+      WHERE memory_relations.workspace_id = ? ORDER BY memory_relations.evidence_count DESC, memory_relations.confidence DESC LIMIT 60`)
+      .bind(id).all<{ id: string; relation_type: string; confidence: number; evidence_count: number; source_name: string; target_name: string }>(),
+    DB.prepare(`SELECT memory_conflicts.id, memory_conflicts.subject_key, memory_conflicts.status, memory_conflicts.reason,
+        memory_conflicts.created_at, memory_conflicts.resolved_at, memory_conflicts.resolution_memory_id,
+        left_record.id AS left_id, left_record.title AS left_title, left_record.detail AS left_detail,
+        right_record.id AS right_id, right_record.title AS right_title, right_record.detail AS right_detail
+      FROM memory_conflicts
+      JOIN memory_records AS left_record ON left_record.id = memory_conflicts.left_memory_id
+      JOIN memory_records AS right_record ON right_record.id = memory_conflicts.right_memory_id
+      WHERE memory_conflicts.workspace_id = ? ORDER BY memory_conflicts.status = 'open' DESC, memory_conflicts.created_at DESC LIMIT 30`)
+      .bind(id).all<{ id: string; subject_key: string; status: string; reason: string; created_at: string; resolved_at: string | null; resolution_memory_id: string | null; left_id: string; left_title: string; left_detail: string; right_id: string; right_title: string; right_detail: string }>(),
+  ]);
+  return {
+    ...status,
+    entities: entities.results.map((entity) => ({ id: entity.id, name: entity.display_name, type: entity.entity_type, mentionCount: entity.mention_count, firstSeenAt: entity.first_seen_at, lastSeenAt: entity.last_seen_at })),
+    relations: relations.results.map((relation) => ({ id: relation.id, type: relation.relation_type, confidence: relation.confidence, evidenceCount: relation.evidence_count, source: relation.source_name, target: relation.target_name })),
+    conflicts: conflicts.results.map((conflict) => ({
+      id: conflict.id, subjectKey: conflict.subject_key, status: conflict.status, reason: conflict.reason,
+      createdAt: conflict.created_at, resolvedAt: conflict.resolved_at, resolutionMemoryId: conflict.resolution_memory_id,
+      left: { id: conflict.left_id, title: conflict.left_title, detail: conflict.left_detail },
+      right: { id: conflict.right_id, title: conflict.right_title, detail: conflict.right_detail },
+    })),
+  };
+}
+
+export async function resolveMemoryConflict(input: { conflictId: string; selectedMemoryId: string; actor: string }) {
+  await ensureWorkspace();
+  const { DB } = runtimeEnv();
+  const id = workspaceId();
+  const conflict = await DB.prepare(`SELECT id, left_memory_id, right_memory_id, status FROM memory_conflicts
+    WHERE id = ? AND workspace_id = ? LIMIT 1`).bind(input.conflictId, id)
+    .first<{ id: string; left_memory_id: string; right_memory_id: string; status: string }>();
+  if (!conflict) throw new ApiError("Memory conflict not found.", 404, "memory_conflict_not_found");
+  if (conflict.status !== "open") throw new ApiError("This memory conflict is already resolved.", 409, "memory_conflict_resolved");
+  if (input.selectedMemoryId !== conflict.left_memory_id && input.selectedMemoryId !== conflict.right_memory_id) {
+    throw new ApiError("Selected memory is not part of this conflict.", 400, "memory_conflict_selection_invalid");
+  }
+  const rejectedMemoryId = input.selectedMemoryId === conflict.left_memory_id ? conflict.right_memory_id : conflict.left_memory_id;
+  const selected = await DB.prepare("SELECT knowledge_type, expires_at, superseded_by FROM memory_records WHERE id = ? AND workspace_id = ?")
+    .bind(input.selectedMemoryId, id).first<{ knowledge_type: KnowledgeType; expires_at: string | null; superseded_by: string | null }>();
+  if (!selected || selected.superseded_by) throw new ApiError("Selected memory is no longer available.", 409, "memory_conflict_selection_stale");
+  const now = new Date().toISOString();
+  const expired = Boolean(selected.expires_at && new Date(selected.expires_at).getTime() <= Date.now());
+  const allowDirectReuse = !expired && selected.knowledge_type !== "transactional" ? 1 : 0;
+  const claimed = await DB.prepare("UPDATE memory_conflicts SET status = 'resolving' WHERE id = ? AND workspace_id = ? AND status = 'open'")
+    .bind(input.conflictId, id).run();
+  if ((claimed.meta.changes ?? 0) !== 1) throw new ApiError("This conflict is already being resolved.", 409, "memory_conflict_claimed");
+  try {
+    await DB.batch([
+      DB.prepare(`UPDATE memory_records SET requires_refresh = 0, allow_direct_reuse = ?, last_confirmed_at = ?,
+        confidence = MIN(1, confidence + 0.1) WHERE id = ? AND workspace_id = ?`)
+        .bind(allowDirectReuse, now, input.selectedMemoryId, id),
+      DB.prepare(`UPDATE memory_records SET superseded_by = ?, requires_refresh = 1, allow_direct_reuse = 0,
+        effective_to = ? WHERE id = ? AND workspace_id = ?`)
+        .bind(input.selectedMemoryId, now, rejectedMemoryId, id),
+      DB.prepare("UPDATE answer_cache SET record_id = ? WHERE workspace_id = ? AND record_id = ?")
+        .bind(input.selectedMemoryId, id, rejectedMemoryId),
+      DB.prepare(`UPDATE memory_conflicts SET status = 'resolved', resolved_at = ?, resolution_memory_id = ?
+        WHERE id = ? AND workspace_id = ? AND status = 'resolving'`)
+        .bind(now, input.selectedMemoryId, input.conflictId, id),
+    ]);
+  } catch (error) {
+    await DB.prepare("UPDATE memory_conflicts SET status = 'open' WHERE id = ? AND workspace_id = ? AND status = 'resolving'")
+      .bind(input.conflictId, id).run();
+    throw error;
+  }
+  await recordWorkspaceEvent({
+    actor: input.actor,
+    eventType: "memory_conflict_resolved",
+    content: `Selected memory ${input.selectedMemoryId} over ${rejectedMemoryId}.`,
+    sourceType: "system",
+    sourceId: input.conflictId,
+    occurredAt: now,
+    metadata: { conflictId: input.conflictId, selectedMemoryId: input.selectedMemoryId, rejectedMemoryId },
+  });
+  await bumpKnowledgeVersion();
+  return { conflictId: input.conflictId, status: "resolved" as const, selectedMemoryId: input.selectedMemoryId, rejectedMemoryId, resolvedAt: now, directReuseAllowed: Boolean(allowDirectReuse) };
 }
 
 export function normalizeQuestion(value: string) {
@@ -875,6 +1101,8 @@ export async function retrieveWorkspaceAnswers(question: string, apiKey?: string
     .bind(id, await questionFingerprint(question))
     .first<MemoryRow>();
   if (exact) {
+    await DB.prepare("UPDATE memory_records SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ? AND workspace_id = ?")
+      .bind(new Date().toISOString(), exact.id, id).run();
     return { matches: [{ record: exact, score: 1, lexicalScore: 1, semanticScore: 1, matchType: "exact" as const, retrievalMode: "exact" as const, freshness: freshness(exact) }], embeddingInputTokens: 0, embeddingProvider: "exact", embeddingModel: undefined, embeddingPurpose: "exact_fingerprint", embeddingFallbackReason: undefined };
   }
 
@@ -882,6 +1110,7 @@ export async function retrieveWorkspaceAnswers(question: string, apiKey?: string
     .bind(id)
     .all<MemoryRow>()).results;
   if (!results.length) return { matches: [], embeddingInputTokens: 0, embeddingProvider: "none", embeddingModel: undefined, embeddingPurpose: undefined, embeddingFallbackReason: undefined };
+  const entityScores = await retrieveEntitySignals(DB, id, question);
   const lexical = results.map((record) => ({ record, lexicalScore: lexicalSimilarity(question, `${record.title} ${record.summary ?? ""}`) }));
 
   // MCP hosts already have an LLM. When Relay has no embedding credential, keep
@@ -890,12 +1119,14 @@ export async function retrieveWorkspaceAnswers(question: string, apiKey?: string
   if (!embedding.config) {
     const matches = lexical.map((item) => ({
       ...item,
-      score: item.lexicalScore,
+      score: hybridMemoryScore({ semantic: 0, lexical: item.lexicalScore, entity: entityScores.get(item.record.id), confidence: item.record.confidence, importance: item.record.importance, createdAt: item.record.created_at }),
+      entityScore: entityScores.get(item.record.id) ?? 0,
       semanticScore: 0,
       matchType: "similar" as const,
       retrievalMode: "lexical" as const,
       freshness: freshness(item.record),
     })).sort((a, b) => b.score - a.score).slice(0, limit);
+    if (matches.length) await DB.batch(matches.map((match) => DB.prepare("UPDATE memory_records SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ? AND workspace_id = ?").bind(new Date().toISOString(), match.record.id, id)));
     return { matches, embeddingInputTokens: 0, embeddingProvider: "lexical" as const, embeddingModel: undefined, embeddingPurpose: undefined, embeddingFallbackReason: "No embedding credential is configured for the selected provider." };
   }
 
@@ -917,12 +1148,14 @@ export async function retrieveWorkspaceAnswers(question: string, apiKey?: string
     const fallbackReason = error instanceof Error ? error.message : "Embedding provider request failed.";
     const matches = lexical.map((item) => ({
       ...item,
-      score: item.lexicalScore,
+      score: hybridMemoryScore({ semantic: 0, lexical: item.lexicalScore, entity: entityScores.get(item.record.id), confidence: item.record.confidence, importance: item.record.importance, createdAt: item.record.created_at }),
+      entityScore: entityScores.get(item.record.id) ?? 0,
       semanticScore: 0,
       matchType: "similar" as const,
       retrievalMode: "lexical" as const,
       freshness: freshness(item.record),
     })).sort((a, b) => b.score - a.score).slice(0, limit);
+    if (matches.length) await DB.batch(matches.map((match) => DB.prepare("UPDATE memory_records SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ? AND workspace_id = ?").bind(new Date().toISOString(), match.record.id, id)));
     return { matches, embeddingInputTokens: 0, embeddingProvider: "lexical_fallback" as const, embeddingModel: provider.model, embeddingPurpose: "semantic_similarity" as const, embeddingFallbackReason: fallbackReason };
   }
   let cursor = 1;
@@ -941,13 +1174,15 @@ export async function retrieveWorkspaceAnswers(question: string, apiKey?: string
     const semanticScore = Math.max(0, cosineSimilarity(query, vectors.get(item.record.id) ?? []));
     return {
       ...item,
-      score: semanticScore * 0.76 + item.lexicalScore * 0.24,
+      score: hybridMemoryScore({ semantic: semanticScore, lexical: item.lexicalScore, entity: entityScores.get(item.record.id), confidence: item.record.confidence, importance: item.record.importance, createdAt: item.record.created_at }),
       semanticScore,
+      entityScore: entityScores.get(item.record.id) ?? 0,
       matchType: "hybrid" as const,
       retrievalMode: "hybrid" as const,
       freshness: freshness(item.record),
     };
   }).sort((a, b) => b.score - a.score).slice(0, limit);
+  if (matches.length) await DB.batch(matches.map((match) => DB.prepare("UPDATE memory_records SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ? AND workspace_id = ?").bind(new Date().toISOString(), match.record.id, id)));
   return { matches, embeddingInputTokens: generated.inputTokens, embeddingProvider: provider.kind, embeddingModel: provider.model, embeddingPurpose: "semantic_similarity" as const, embeddingFallbackReason: undefined };
 }
 

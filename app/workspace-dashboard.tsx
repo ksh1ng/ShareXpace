@@ -22,6 +22,9 @@ type MemoryItem = {
   sourceUrl: string | null;
   summary: string | null;
   version: number;
+  memoryType?: "episodic" | "semantic" | "decision" | "procedural" | "preference";
+  confidence?: number;
+  importance?: number;
   stale: boolean;
   searchedAt?: string | null;
   cacheHitCount?: number;
@@ -142,6 +145,28 @@ type WorkspaceInfo = {
   name: string;
 };
 
+type MemoryGraph = {
+  entityCount: number;
+  relationCount: number;
+  openConflictCount: number;
+  entities: Array<{ id: string; name: string; type: string; mentionCount: number; firstSeenAt: string; lastSeenAt: string }>;
+  relations: Array<{ id: string; type: string; confidence: number; evidenceCount: number; source: string; target: string }>;
+  conflicts: Array<{
+    id: string;
+    subjectKey: string;
+    status: "open" | "resolved";
+    reason: string;
+    createdAt: string;
+    resolvedAt: string | null;
+    resolutionMemoryId: string | null;
+    left: { id: string; title: string; detail: string };
+    right: { id: string; title: string; detail: string };
+  }>;
+  recentConsolidationRuns: Array<{ id: string; status: string; processed?: number; entitiesUpserted: number; relationsUpserted: number; duplicatesMerged: number; conflictsFound: number; completedAt: string | null }>;
+};
+
+const emptyMemoryGraph: MemoryGraph = { entityCount: 0, relationCount: 0, openConflictCount: 0, entities: [], relations: [], conflicts: [], recentConsolidationRuns: [] };
+
 export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWorkspaceId?: string } = {}) {
   const [activeTab, setActiveTab] = useState("Workspace");
   const [query, setQuery] = useState("");
@@ -178,6 +203,8 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
   const [resetWorkspaceId, setResetWorkspaceId] = useState("");
   const [resetPhrase, setResetPhrase] = useState("");
   const [resettingKnowledge, setResettingKnowledge] = useState(false);
+  const [memoryGraph, setMemoryGraph] = useState<MemoryGraph>(emptyMemoryGraph);
+  const [brainBusy, setBrainBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const workspaceQuery = initialWorkspaceId ? `?workspace_id=${encodeURIComponent(initialWorkspaceId)}` : "";
   const workspaceApi = useCallback((path: string) => `${path}${workspaceQuery}`, [workspaceQuery]);
@@ -221,6 +248,30 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
     return () => { active = false; window.clearInterval(interval); };
   }, [workspaceApi]);
 
+  const refreshMemoryGraph = useCallback(async () => {
+    const response = await fetch(workspaceApi("/api/memory-graph"));
+    const data = await response.json() as MemoryGraph & { error?: string };
+    if (!response.ok) throw new Error(data.error || "Unable to load the second brain.");
+    setMemoryGraph(data);
+    return data;
+  }, [workspaceApi]);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const response = await fetch(workspaceApi("/api/memory-graph"));
+        const data = await response.json() as MemoryGraph;
+        if (active && response.ok) setMemoryGraph(data);
+      } catch {
+        // The main workspace remains usable while graph data is temporarily unavailable.
+      }
+    };
+    void load();
+    const interval = window.setInterval(load, 15000);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [workspaceApi]);
+
   useEffect(() => {
     let active = true;
     const load = () => fetch(workspaceApi("/api/chat")).then((response) => response.ok ? response.json() : Promise.reject(new Error("Unable to load shared chat.")))
@@ -239,6 +290,13 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
     } catch {
       setError("Unable to copy the Workspace ID. Select and copy it manually.");
     }
+  }
+
+  function navigateTo(item: string) {
+    setActiveTab(item);
+    const target = item === "Workspace" ? document.querySelector(".content")
+      : document.getElementById(item === "Shared chat" ? "shared-chat" : item === "Second brain" ? "second-brain" : "shared-memory");
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   async function requestEstimate(question: string, operation: TokenOperation = "auto", recordId?: string) {
@@ -499,6 +557,55 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
     }
   }
 
+  async function consolidateSecondBrain() {
+    if (brainBusy) return;
+    setBrainBusy(true);
+    setError("");
+    try {
+      const response = await fetch(workspaceApi("/api/knowledge/consolidate"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 50 }),
+      });
+      const data = await response.json() as { processed?: number; remaining?: number; entitiesUpserted?: number; relationsUpserted?: number; conflictsFound?: number; error?: string };
+      if (!response.ok) throw new Error(data.error || "The second brain could not be organized.");
+      await refreshMemoryGraph();
+      setToast(`Second brain organized · ${data.processed ?? 0} memories · ${data.entitiesUpserted ?? 0} entity links · ${data.conflictsFound ?? 0} conflicts found`);
+      window.setTimeout(() => setToast(""), 4500);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The second brain could not be organized.");
+    } finally {
+      setBrainBusy(false);
+    }
+  }
+
+  async function resolveConflict(conflictId: string, selectedMemoryId: string) {
+    if (brainBusy) return;
+    setBrainBusy(true);
+    setError("");
+    try {
+      const response = await fetch(workspaceApi("/api/memory-graph"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ conflictId, selectedMemoryId }),
+      });
+      const data = await response.json() as { selectedMemoryId?: string; rejectedMemoryId?: string; directReuseAllowed?: boolean; error?: string };
+      if (!response.ok) throw new Error(data.error || "The conflict could not be resolved.");
+      setMemory((items) => items.map((item) => item.id === data.selectedMemoryId
+        ? { ...item, requiresRefresh: false, allowDirectReuse: Boolean(data.directReuseAllowed), stale: false, confidence: Math.min(1, (item.confidence ?? 0.7) + 0.1) }
+        : item.id === data.rejectedMemoryId
+          ? { ...item, requiresRefresh: true, allowDirectReuse: false, stale: true, supersededBy: data.selectedMemoryId ?? null }
+          : item));
+      await refreshMemoryGraph();
+      setToast("Conflict resolved · the selected memory is now the current team answer");
+      window.setTimeout(() => setToast(""), 4200);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The conflict could not be resolved.");
+    } finally {
+      setBrainBusy(false);
+    }
+  }
+
   return (
     <main className="app-shell">
       <aside className="sidebar">
@@ -514,17 +621,18 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
         </button>
 
         <nav className="main-nav" aria-label="Main navigation">
-          {["Workspace", "Shared chat", "Shared memory"].map((item) => (
+          {["Workspace", "Shared chat", "Second brain", "Shared memory"].map((item) => (
             <button
               key={item}
               className={activeTab === item ? "active" : ""}
-              onClick={() => setActiveTab(item)}
+              onClick={() => navigateTo(item)}
               type="button"
             >
-              <span>{item === "Workspace" ? "⌂" : item === "Shared chat" ? "◌" : "◫"}</span>
+              <span>{item === "Workspace" ? "⌂" : item === "Shared chat" ? "◌" : item === "Second brain" ? "◎" : "◫"}</span>
               {item}
               {item === "Shared memory" && <em>{memory.length}</em>}
               {item === "Shared chat" && <em>{chat.length}</em>}
+              {item === "Second brain" && <em>{memoryGraph.openConflictCount || memoryGraph.entityCount}</em>}
             </button>
           ))}
         </nav>
@@ -595,7 +703,7 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
             </div>
           </section>
 
-          <section className="collab-section">
+          <section className="collab-section" id="shared-chat">
             <div className="section-heading"><div><p className="eyebrow">TEAM THREAD</p><h2>Shared chat & agent tasks</h2><p>Discuss together, then hand any message to an agent without leaving the conversation.</p></div><span className="sync-pill"><i /> Live workspace history</span></div>
             <div className="collab-grid">
               <div className="chat-panel">
@@ -714,7 +822,52 @@ export default function WorkspaceDashboard({ initialWorkspaceId }: { initialWork
             )}
           </section>
 
-          <section className="knowledge-section">
+          <section className="second-brain-section" id="second-brain" aria-labelledby="second-brain-title">
+            <div className="second-brain-heading">
+              <div><p className="eyebrow">WORKSPACE SECOND BRAIN</p><h2 id="second-brain-title">Turn history into useful memory</h2><p>Relay connects repeated people, tools, projects and decisions. It keeps the original evidence, spots disagreement, and avoids silently reusing a doubtful answer.</p></div>
+              <button type="button" onClick={consolidateSecondBrain} disabled={brainBusy}>{brainBusy ? "Organizing…" : "Organize memory now"}</button>
+            </div>
+            <div className="brain-stats">
+              <article><span>◎</span><div><strong>{memoryGraph.entityCount.toLocaleString()}</strong><small>Things recognized</small></div></article>
+              <article><span>↔</span><div><strong>{memoryGraph.relationCount.toLocaleString()}</strong><small>Connections learned</small></div></article>
+              <article className={memoryGraph.openConflictCount ? "needs-attention" : "healthy"}><span>{memoryGraph.openConflictCount ? "!" : "✓"}</span><div><strong>{memoryGraph.openConflictCount.toLocaleString()}</strong><small>Answers needing review</small></div></article>
+              <article><span>↻</span><div><strong>{memoryGraph.recentConsolidationRuns[0]?.status === "completed" ? "Ready" : memoryGraph.recentConsolidationRuns[0]?.status ?? "Waiting"}</strong><small>Memory organizer</small></div></article>
+            </div>
+
+            <div className="brain-grid">
+              <article className="brain-panel">
+                <header><div><span>WHAT RELAY RECOGNIZES</span><h3>People, projects and tools</h3></div><small>More mentions = stronger memory</small></header>
+                <div className="entity-cloud">
+                  {memoryGraph.entities.slice(0, 16).map((entity) => <span className={`entity-chip ${entity.type}`} key={entity.id}><b>{entity.name}</b><small>{entity.mentionCount} mention{entity.mentionCount === 1 ? "" : "s"}</small></span>)}
+                  {memoryGraph.entities.length === 0 && <p>No entities yet. Organize existing memory or add the first team answer.</p>}
+                </div>
+              </article>
+              <article className="brain-panel">
+                <header><div><span>HOW THINGS CONNECT</span><h3>Strongest relationships</h3></div><small>Built from repeated evidence</small></header>
+                <div className="relation-list">
+                  {memoryGraph.relations.slice(0, 10).map((relation) => <div key={relation.id}><b>{relation.source}</b><span>{relation.type.replaceAll("_", " ")}</span><b>{relation.target}</b><small>{relation.evidenceCount}×</small></div>)}
+                  {memoryGraph.relations.length === 0 && <p>No relationships yet. They appear as knowledge accumulates.</p>}
+                </div>
+              </article>
+            </div>
+
+            <div className="conflict-review">
+              <header><div><span>MEMORY SAFETY CHECK</span><h3>Answers that disagree</h3><p>Relay pauses direct reuse until a team member chooses which answer is current.</p></div><b>{memoryGraph.openConflictCount} open</b></header>
+              {memoryGraph.conflicts.filter((conflict) => conflict.status === "open").map((conflict) => (
+                <article className="conflict-card" key={conflict.id}>
+                  <div className="conflict-topic"><span>Same question, different answers</span><strong>{conflict.left.title}</strong></div>
+                  <div className="conflict-options">
+                    <section><small>OPTION A</small><p>{conflict.left.detail}</p><button type="button" disabled={brainBusy} onClick={() => resolveConflict(conflict.id, conflict.left.id)}>Keep this answer</button></section>
+                    <i>OR</i>
+                    <section><small>OPTION B</small><p>{conflict.right.detail}</p><button type="button" disabled={brainBusy} onClick={() => resolveConflict(conflict.id, conflict.right.id)}>Keep this answer</button></section>
+                  </div>
+                </article>
+              ))}
+              {memoryGraph.openConflictCount === 0 && <div className="conflict-empty"><span>✓</span><div><b>No unresolved disagreements</b><small>Cached answers can only be reused when their freshness and confidence checks also pass.</small></div></div>}
+            </div>
+          </section>
+
+          <section className="knowledge-section" id="shared-memory">
             <div className="section-heading"><div><h2>Shared knowledge</h2><p>Responses saved after RAG or Full Generation. Cache reuses, chat messages and uploaded sources stay out of this view.</p></div><div className="knowledge-actions"><button className="reset-knowledge-button" onClick={() => setResetOpen(true)} disabled={searching || resettingKnowledge} type="button">Reset knowledge</button><button className="upload-button" onClick={() => fileInput.current?.click()} disabled={searching || resettingKnowledge} type="button">↑ Upload source</button></div></div>
             <input ref={fileInput} className="visually-hidden" type="file" accept=".txt,.md,.csv,.json,.pdf,image/png,image/jpeg,image/webp" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadFile(file); }} />
             <div className="filter-row">

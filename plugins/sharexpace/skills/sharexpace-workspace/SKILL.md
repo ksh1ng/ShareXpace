@@ -46,6 +46,8 @@ Pass the remembered `memberName` to every tool in this lifecycle. Never bypass p
 - Use `relay_post_update` to post human discussion, progress, decisions, or completed agent work to the Workspace chat without invoking a model.
 - Use `relay_search_memory` for read-only lookup when the user explicitly wants to inspect existing team knowledge rather than start a new routed task.
 - Use `relay_get_workspace` to inspect activity, route statistics, connected-agent activity, and savings.
+- Use `relay_consolidate_memory` when the member asks to build or refresh the Workspace second-brain graph. It processes unconsolidated records, merges exact duplicates, and reports conflicts without calling a model.
+- Use `relay_resolve_memory_conflict` only after showing both preserved answers and receiving the member's explicit selection. Pass `confirmedByUser: true`; the unselected answer remains as superseded history.
 - Treat each Workspace as isolated. Never reuse a Workspace ID from another team unless the user selected it.
 - Show the Workspace dashboard as `https://relay-production-2026.opompm841218.chatgpt.site/<workspaceId>` when a tool response does not already include `uiUrl`.
 

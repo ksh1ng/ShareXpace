@@ -1,4 +1,4 @@
-import { ensureWorkspace, getChatMessages, relativeTime, requireActor, runtimeEnv, withRequestedWorkspaceResponse, workspaceId } from "../_lib/workspace";
+import { ensureWorkspace, getChatMessages, recordWorkspaceEvent, relativeTime, requireActor, runtimeEnv, withRequestedWorkspaceResponse, workspaceId } from "../_lib/workspace";
 
 function present(message: Awaited<ReturnType<typeof getChatMessages>>[number]) {
   return {
@@ -41,6 +41,7 @@ export async function POST(request: Request) {
       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)`)
       .bind(id, workspaceId(), actor, type, content, agent, billingMode, status, createdAt)
       .run();
+    await recordWorkspaceEvent({ actor, eventType: type === "task" ? "task_requested" : "discussion_posted", content, sourceType: "chat_message", sourceId: id, occurredAt: createdAt, metadata: { agent, billingMode, status } });
     return Response.json({ message: { id, author: actor, type, content, agent, model: null, billingMode, status, sourceMessageId: null, time: "Just now" } }, { status: 201 });
   });
 }

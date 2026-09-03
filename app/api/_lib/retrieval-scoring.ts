@@ -32,3 +32,30 @@ export function lexicalSimilarity(left: string, right: string) {
   const intersection = [...a].filter((term) => b.has(term)).length;
   return Math.min(0.98, (intersection / Math.min(a.size, b.size)) * 0.82 + (intersection / new Set([...a, ...b]).size) * 0.18);
 }
+
+function clamp(value: number) {
+  return Math.max(0, Math.min(1, value));
+}
+
+export function recencyScore(createdAt: string, now = Date.now(), halfLifeDays = 30) {
+  const age = Math.max(0, now - new Date(createdAt).getTime());
+  if (!Number.isFinite(age)) return 0;
+  return Math.exp(-Math.LN2 * age / (halfLifeDays * 86_400_000));
+}
+
+export function hybridMemoryScore(input: {
+  semantic: number;
+  lexical: number;
+  entity?: number;
+  confidence?: number;
+  importance?: number;
+  createdAt: string;
+  now?: number;
+}) {
+  const relevance = clamp(input.semantic) * 0.68 + clamp(input.lexical) * 0.22 + clamp(input.entity ?? 0) * 0.1;
+  const quality = clamp(input.confidence ?? 0.7) * 0.6 + clamp(input.importance ?? 0.5) * 0.4;
+  const recency = recencyScore(input.createdAt, input.now);
+  // Relevance remains dominant so existing cache thresholds retain their
+  // meaning; memory quality and recency only rerank otherwise similar records.
+  return clamp(relevance * (0.82 + quality * 0.13 + recency * 0.05));
+}

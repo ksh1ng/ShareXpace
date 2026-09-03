@@ -84,6 +84,33 @@ The stateless Streamable HTTP-compatible endpoint is `https://<relay-host>/api/m
 - `relay_refresh_preflight` and `relay_refresh` — refresh a sourced record while preserving the old version.
 - `relay_post_update` — return agent progress or results to the shared chat without an LLM call.
 - `relay_get_workspace` — read route, savings, memory and MCP activity state.
+- `relay_consolidate_memory` — incrementally builds the Workspace entity graph, merges exact duplicate memory, and flags conflicting answers without calling a model.
+- `relay_resolve_memory_conflict` — after explicit member confirmation, selects the current answer while preserving the rejected answer as superseded history.
+
+Workspace memory now uses two layers: append-only `workspace_events` preserve the original history, while structured memory records carry type, confidence, importance, validity and source links. Consolidation extracts lightweight entities and co-occurrence relations, preserves evidence, merges only exact duplicates, and blocks direct cache reuse when the same normalized subject has conflicting answers. Entity matches contribute an additional signal to Hybrid retrieval, while semantic and lexical scores remain visible independently.
+
+## Workspace Second Brain
+
+The Second Brain turns raw Workspace history into maintained team memory. In plain terms, it helps Relay answer four questions before reusing knowledge:
+
+1. **What happened?** Append-only events preserve chat, agent results, uploads, decisions and their authors.
+2. **What is this about?** Structured memory classifies knowledge and links people, projects, files, tools and concepts.
+3. **Can we trust it now?** Confidence, importance, validity, freshness and version fields affect retrieval and direct reuse.
+4. **Does anything disagree?** Exact duplicates merge their evidence. Different answers to the same normalized question become reviewable conflicts and cannot be returned directly from Semantic Cache.
+
+The signed-in Dashboard includes a **Second brain** section with graph totals, recognized entities, strongest relationships, consolidation controls and conflict review. Browser writes remain authenticated and Workspace-scoped.
+
+New protected endpoints:
+
+- `GET /api/memory-graph` — graph summary, entities, relations, conflicts and recent consolidation runs.
+- `POST /api/memory-graph` — resolves one open conflict using an explicitly selected memory record.
+- `POST /api/knowledge/consolidate` — processes a bounded batch of unconsolidated memory without an LLM call.
+
+The Worker also exposes a `scheduled` handler that processes a small batch per Workspace when a Cloudflare cron trigger is configured. Manual Dashboard and MCP consolidation remain available when no schedule is configured.
+
+Database migrations `0010_second_brain_foundation.sql` and `0011_memory_graph.sql` add event history, source lineage, memory quality fields, entities, links, relations, conflicts and consolidation audit records. Existing chat and memory are backfilled by `0010`.
+
+For a nontechnical walkthrough, see [SECOND_BRAIN_GUIDE.md](./SECOND_BRAIN_GUIDE.md).
 
 Resources are available at `relay://workspace/<workspace-id>/{summary,memory,activity,savings}`. `RoamTogether` is the default Workspace name and ID. A client registers the MCP server once, for example `/api/mcp?member=Alice`. It then passes `workspaceId` to each Workspace tool; creating or switching a Workspace never requires another Codex MCP configuration. The Sites dispatch access mode must be `public` so non-browser MCP clients reach the Worker instead of receiving the Sign in with ChatGPT HTML page. The root layout still requires ChatGPT sign-in for the Dashboard, and browser data/write routes enforce authenticated-user headers. MCP calls are recorded in `mcp_events`. Because Streamable HTTP is stateless, the Dashboard defines a connected agent as an actor/client pair with MCP activity inside `RELAY_AGENT_ONLINE_WINDOW_SECONDS` and refreshes that view every ten seconds.
 

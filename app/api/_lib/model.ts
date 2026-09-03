@@ -9,6 +9,8 @@ import {
   freshness,
   getKnowledgeVersion,
   getWorkspaceState,
+  memoryTypeForKnowledge,
+  recordMemoryOrigin,
   recordRoutingEvent,
   requireTokenEstimate,
   resolveApiKey,
@@ -360,6 +362,7 @@ export async function generateWorkspaceAnswer(input: {
         input.version ?? 1,
       ),
   ]);
+  await recordMemoryOrigin({ memoryId: id, actor: input.actor, title: input.question, detail: answer, occurredAt: createdAt.toISOString(), memoryType: memoryTypeForKnowledge(knowledgeType), confidence: knowledgeType === "internal_decision" ? 0.9 : 0.75, importance: knowledgeType === "internal_decision" ? 0.85 : 0.6, consolidationExcludeMemoryId: input.targetRecordId, metadata: { agent: input.agent, model: MODEL, knowledgeType, route: plan.route } });
   await cacheAnswer(input.question, id, createdAt.toISOString());
   await recordRoutingEvent({
     route: plan.route,

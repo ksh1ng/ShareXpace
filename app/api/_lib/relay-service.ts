@@ -10,6 +10,8 @@ import {
   expiresAtFor,
   freshness,
   getWorkspaceState,
+  memoryTypeForKnowledge,
+  recordMemoryOrigin,
   recordRoutingEvent,
   questionFingerprint,
   requireTokenEstimate,
@@ -46,6 +48,14 @@ export function presentMemoryRecord(record: MemoryRow) {
     sourceUrl: record.source_url,
     summary: record.summary,
     version: record.version,
+    memoryType: record.memory_type,
+    confidence: record.confidence,
+    importance: record.importance,
+    effectiveFrom: record.effective_from,
+    effectiveTo: record.effective_to,
+    lastConfirmedAt: record.last_confirmed_at,
+    lastAccessedAt: record.last_accessed_at,
+    accessCount: record.access_count,
     stale: !status.fresh,
     staleReason: status.reason,
   };
@@ -304,13 +314,33 @@ export async function relaySearchMemory(input: { question: unknown; limit?: numb
   const question = validateQuestion(input.question);
   const key = runtimeEnv().OPENAI_API_KEY?.trim();
   const result = await retrieveWorkspaceAnswers(question, key, Math.min(Math.max(input.limit ?? 5, 1), 10));
+  const matches = await Promise.all(result.matches.map(async (match) => {
+    const sources = await runtimeEnv().DB.prepare(`SELECT workspace_events.id, workspace_events.event_type, workspace_events.source_type,
+        workspace_events.source_id, workspace_events.actor, workspace_events.occurred_at
+      FROM memory_sources JOIN workspace_events ON workspace_events.id = memory_sources.event_id
+      WHERE memory_sources.workspace_id = ? AND memory_sources.memory_id = ? ORDER BY workspace_events.occurred_at DESC LIMIT 5`)
+      .bind(workspaceId(), match.record.id)
+      .all<{ id: string; event_type: string; source_type: string; source_id: string | null; actor: string; occurred_at: string }>();
+    const entities = await runtimeEnv().DB.prepare(`SELECT memory_entities.id, memory_entities.display_name, memory_entities.entity_type,
+        memory_entity_links.relevance, memory_entity_links.mention_count
+      FROM memory_entity_links JOIN memory_entities ON memory_entities.id = memory_entity_links.entity_id
+      WHERE memory_entity_links.workspace_id = ? AND memory_entity_links.memory_id = ? ORDER BY memory_entity_links.relevance DESC LIMIT 12`)
+      .bind(workspaceId(), match.record.id)
+      .all<{ id: string; display_name: string; entity_type: string; relevance: number; mention_count: number }>();
+    return {
+      ...presentMatch(match),
+      route: match.freshness.directReuseAllowed ? "semantic_cache" as DefenseRoute : "rag" as DefenseRoute,
+      sources: sources.results.map((source) => ({ id: source.id, eventType: source.event_type, sourceType: source.source_type, sourceId: source.source_id, actor: source.actor, occurredAt: source.occurred_at })),
+      entities: entities.results.map((entity) => ({ id: entity.id, name: entity.display_name, type: entity.entity_type, relevance: entity.relevance, mentionCount: entity.mention_count })),
+    };
+  }));
   return {
     embeddingInputTokens: result.embeddingInputTokens,
     embeddingProvider: result.embeddingProvider,
     embeddingModel: result.embeddingModel,
     embeddingPurpose: result.embeddingPurpose,
     embeddingFallbackReason: result.embeddingFallbackReason,
-    matches: result.matches.map((match) => ({ ...presentMatch(match), route: match.freshness.directReuseAllowed ? "semantic_cache" as DefenseRoute : "rag" as DefenseRoute })),
+    matches,
   };
 }
 
@@ -458,6 +488,7 @@ export async function relaySubmitAgentResult(input: {
       expiresAtFor(knowledgeType, createdAt), createdAt.toISOString(), knowledgeType === "transactional" ? 0 : 1,
       old?.source_url ?? null, summary, version)
     .run();
+  await recordMemoryOrigin({ memoryId: id, actor: input.actor, title: question, detail: answer, occurredAt: createdAt.toISOString(), memoryType: memoryTypeForKnowledge(knowledgeType), confidence: knowledgeType === "internal_decision" ? 0.9 : 0.75, importance: knowledgeType === "internal_decision" ? 0.85 : 0.6, consolidationExcludeMemoryId: old?.id, metadata: { agent, model, knowledgeType, route: estimate.route } });
   if (old) {
     await runtimeEnv().DB.prepare("UPDATE memory_records SET superseded_by = ?, requires_refresh = 1, allow_direct_reuse = 0 WHERE id = ? AND workspace_id = ?")
       .bind(id, old.id, workspaceId()).run();

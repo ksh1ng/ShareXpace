@@ -7,7 +7,9 @@ import {
   errorResponse,
   findBestMatch,
   getWorkspaceState,
+  linkMemoryToRecordedSource,
   recordRoutingEvent,
+  recordWorkspaceEvent,
   relativeTime,
   requireActor,
   requireTokenEstimate,
@@ -56,6 +58,7 @@ export async function POST(request: Request) {
     let usedBillingMode: "master" | "personal" | "cache" = billingMode;
     let defense;
     let usage;
+    let generatedMemoryId: string | null = null;
     if (match && route === "semantic_cache") {
       const estimate = await requireTokenEstimate({ estimateId: body.estimateId, actor, question: instruction, route, operation: "auto", recordId: match.record.id });
       await claimTokenEstimate(estimate.id);
@@ -71,6 +74,7 @@ export async function POST(request: Request) {
       usage = { source: "semantic_cache", modelCalled: false, estimatedInputTokens: 0, retrievalInputTokens: estimate.retrieval_input_tokens + retrieval.embeddingInputTokens, inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, inputEstimateDelta: 0, savedTokens: match.record.token_count };
     } else {
       const generated = await generateWorkspaceAnswer({ question: instruction, actor, agent, billingMode, personalApiKey: body.personalApiKey, estimateId: body.estimateId, operation: "auto" });
+      generatedMemoryId = generated.record.id;
       answer = generated.record.detail;
       model = generated.record.model || "gpt-5.6";
       defense = generated.defense;
@@ -85,6 +89,8 @@ export async function POST(request: Request) {
         VALUES (?, ?, ?, 'agent', ?, ?, ?, ?, 'done', ?, ?)`)
         .bind(id, workspaceId(), agent, answer, agent, model, usedBillingMode, source.id, createdAt),
     ]);
+    await recordWorkspaceEvent({ actor: agent, eventType: "agent_completed", content: answer, sourceType: "chat_message", sourceId: id, occurredAt: createdAt, metadata: { model, billingMode: usedBillingMode, sourceMessageId: source.id, route } });
+    if (generatedMemoryId) await linkMemoryToRecordedSource(generatedMemoryId, "chat_message", source.id);
     return Response.json({
       message: { id, author: agent, type: "agent", content: answer, agent, model, billingMode: usedBillingMode, status: "done", sourceMessageId: source.id, time: relativeTime(createdAt) },
       route,

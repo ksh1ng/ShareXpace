@@ -15,6 +15,16 @@
 
 Relay 在 RAG／Full Generation case 只把 route、shared context 與操作指令交給 Codex。Codex 使用使用者目前登入帳號可用的模型完成推理，再透過 `relay_submit_result` 把結果存回 Workspace。使用者不需要把自己的 LLM API key 提供給 Relay。
 
+## 第二大腦（簡單版）
+
+ShareXpace 不再只用向量搜尋以前的答案。它會把 Workspace history 保存成不可變事件，再整理成帶有類型、可信度、重要性、時間和來源的記憶。
+
+它會自動認出常見的人、專案、工具、檔案與網址，建立它們之間的關係。完全重複的答案會合併來源；同一問題若出現不同答案，會暫停 Semantic Cache，等待成員在 Dashboard 選擇目前有效的版本。未選答案仍保留為歷史。
+
+Dashboard 的 **Second brain** 區域可以查看實體數、關係數、待處理衝突，並執行批次整理。`relay_get_workspace` 會回傳 graph 狀態；`relay_consolidate_memory` 可整理未處理記憶；`relay_resolve_memory_conflict` 只能在成員明確選擇後使用。
+
+完整的小白說明請參考 repo 根目錄的 `SECOND_BRAIN_GUIDE.md`。
+
 ## 安裝套件需要的全部檔案
 
 ```text

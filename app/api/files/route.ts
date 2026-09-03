@@ -1,4 +1,4 @@
-import { bumpKnowledgeVersion, ensureWorkspace, expiresAtFor, requireActor, runtimeEnv, withRequestedWorkspaceResponse, workspaceId } from "../_lib/workspace";
+import { bumpKnowledgeVersion, ensureWorkspace, expiresAtFor, recordMemoryOrigin, requireActor, runtimeEnv, withRequestedWorkspaceResponse, workspaceId } from "../_lib/workspace";
 import { indexUploadedDocument } from "../_lib/document-ingestion";
 
 const ALLOWED_CONTENT_TYPES = new Set([
@@ -64,6 +64,7 @@ export async function POST(request: Request) {
         `memory-${id}`,
         workspaceId(),
       ).run();
+    await recordMemoryOrigin({ memoryId: `memory-${id}`, actor: author, title: file.name, detail: indexedDetail, eventType: "file_uploaded", occurredAt: createdAt, memoryType: "semantic", confidence: 0.95, importance: 0.7, metadata: { fileId: id, contentType, size: file.size, chunkCount: indexing.chunkCount } });
     const knowledgeVersion = await bumpKnowledgeVersion();
     return Response.json({
       record: {
