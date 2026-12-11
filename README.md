@@ -4,6 +4,10 @@ ShareXpace is a shared AI workspace and MCP gateway for teams and their personal
 
 The production edition deliberately has no demo seeds, fabricated model answers, anonymous hosted fallback, or shared demo database. It requires migrated D1 storage and authenticated requests. For MCP clients, Relay is now a routing and shared-memory layer rather than an LLM proxy: Semantic Cache returns a stored answer, while RAG and Full Generation return an agent handoff so Codex, ChatGPT, or an IDE agent performs the generation with its own host model.
 
+## ShareXpace Knowledge Reuse on Agensi
+
+[ShareXpace Knowledge Reuse](https://www.agensi.io/skills/sharexpace-knowledge-reuse) is a separately sold, local-first skill for finding and reusing project notes. The core workflow does not require a hosted ShareXpace server. The listing is for the skill, not the Dashboard, MCP server, or Codex plugin in this repository.
+
 ## Shareable Codex plugin
 
 Other users can install **ShareXpace** while continuing to use this deployment's D1, R2, document embeddings, Semantic Cache and Dashboard. ShareXpace does not need or receive their model API key: RAG and Full Generation are returned as agent handoffs and completed by the model already available in each user's Codex host. The final result is saved back through `relay_submit_result`.
